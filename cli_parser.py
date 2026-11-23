@@ -4,12 +4,6 @@ from typing import Iterable, List, Set, Tuple
 
 
 def parse_port_spec(spec: str) -> Set[Tuple[str, int]]:
-    """
-    Разбирает одну спецификацию вида:
-      - 'tcp' -> все порты 1..65535 для tcp
-      - 'udp/40000' -> {('udp', 40000)}
-      - 'udp/3000-3100,3200,3300-4000' -> множество пар ('udp', порт)
-    """
     if "/" not in spec:
         proto = spec.lower()
         if proto not in ("tcp", "udp"):
@@ -58,9 +52,6 @@ def parse_port_spec(spec: str) -> Set[Tuple[str, int]]:
 
 
 def build_targets(specs: Iterable[str]) -> List[Tuple[str, int]]:
-    """
-    Собирает общий отсортированный список задач (proto, port) без дублей.
-    """
     spec_list = list(specs)
     all_targets: Set[Tuple[str, int]] = set()
 

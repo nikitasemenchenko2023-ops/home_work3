@@ -16,12 +16,6 @@ conf.verb = 0
 
 
 def parse_port_spec(spec: str) -> Set[Tuple[str, int]]:
-    """
-    Разбирает спецификацию вида:
-      - 'tcp' -> все порты 1..65535 для tcp
-      - 'udp/40000' -> {('udp', 40000)}
-      - 'udp/3000-3100,3200,3300-4000' -> множество пар ('udp', порт)
-    """
     if "/" not in spec:
         proto = spec.lower()
         if proto not in ("tcp", "udp"):
@@ -70,9 +64,6 @@ def parse_port_spec(spec: str) -> Set[Tuple[str, int]]:
 
 
 def build_targets(specs: Iterable[str]) -> List[Tuple[str, int]]:
-    """
-    Формирует отсортированный список уникальных целей (proto, port).
-    """
     spec_list = list(specs)
     all_targets: Set[Tuple[str, int]] = set()
 
@@ -177,7 +168,6 @@ def scan_udp(ip: str, port: int, timeout: float) -> Optional[Tuple[str, int]]:
 
     if resp.haslayer(ICMP):
         icmp_resp = resp[ICMP]
-        # Destination Unreachable (3), Port Unreachable (3) -> порт закрыт
         if icmp_resp.type == 3 and icmp_resp.code == 3:
             return None
 

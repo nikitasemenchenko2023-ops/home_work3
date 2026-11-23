@@ -12,10 +12,6 @@ conf.verb = 0
 
 
 def scan_tcp_syn(ip: str, port: int, timeout: float) -> Optional[str]:
-    """
-    Выполняет TCP SYN-сканирование одного порта.
-    Возвращает 'TCP <port>', если порт открыт, иначе None.
-    """
     sport = random.randint(1025, 65535)
     seq = random.randint(0, (1 << 32) - 1)
 
@@ -40,11 +36,6 @@ def scan_tcp_syn(ip: str, port: int, timeout: float) -> Optional[str]:
 
 
 def scan_udp(ip: str, port: int, timeout: float) -> Optional[str]:
-    """
-    Выполняет UDP-сканирование одного порта.
-    Возвращает 'UDP <port>', если порт открыт (или нет ICMP Port Unreachable за timeout),
-    иначе None.
-    """
     sport = random.randint(1025, 65535)
     udp_pkt = IP(dst=ip) / UDP(sport=sport, dport=port)
     resp = sr1(udp_pkt, timeout=timeout, verbose=0)
