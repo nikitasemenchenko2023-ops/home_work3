@@ -5,7 +5,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
+ALL_PORTS = set(range(1, 65536))
+
+
 def parse_ports(spec):
+    if not spec:
+        return sorted(ALL_PORTS)
+
     ports = set()
 
     for part in spec.split(","):
@@ -46,21 +52,38 @@ def parse_targets(targets):
         "udp": set()
     }
 
+    if not targets:
+        result["tcp"] = ALL_PORTS.copy()
+        result["udp"] = ALL_PORTS.copy()
+        return result
+
     for target in targets:
         target = target.lower()
 
         if "/" in target:
             protocol, ports_spec = target.split("/", 1)
+
+            if protocol == "":
+                protocols = ("tcp", "udp")
+            elif protocol in ("tcp", "udp"):
+                protocols = (protocol,)
+            else:
+                raise ValueError(
+                    f"Неизвестный протокол: {protocol}"
+                )
+
+            ports = parse_ports(ports_spec)
+
+        elif target in ("tcp", "udp"):
+            protocols = (target,)
+            ports = parse_ports(None)
+
         else:
-            protocol = target
-            ports_spec = "1-65535"
+            protocols = ("tcp", "udp")
+            ports = parse_ports(target)
 
-        if protocol not in ("tcp", "udp"):
-            raise ValueError(
-                f"Неизвестный протокол: {protocol}"
-            )
-
-        result[protocol].update(parse_ports(ports_spec))
+        for protocol in protocols:
+            result[protocol].update(ports)
 
     return result
 
@@ -127,7 +150,6 @@ def main():
     parser = argparse.ArgumentParser(
         description="TCP/UDP Port Scanner"
     )
-
     parser.add_argument(
         "ip",
         help="IP-адрес целевого устройства"
@@ -135,15 +157,15 @@ def main():
 
     parser.add_argument(
         "targets",
-        nargs="+",
-        help="Протоколы и порты: tcp/80, udp/53"
+        nargs="*",
+        help="Протоколы и порты: tcp/80, udp/53, 80 или tcp"
     )
 
     parser.add_argument(
         "--timeout",
         type=float,
         default=2.0,
-        help="Таймаут ожидания ответа в секундах (по умолчанию 2)"
+        help="Таймаут в секундах (по умолчанию 2)"
     )
 
     parser.add_argument(
@@ -155,12 +177,11 @@ def main():
     )
 
     parser.add_argument(
-"-v",
+        "-v",
         "--verbose",
         action="store_true",
         help="Вывод времени TCP-сканирования"
     )
-
 
 
     args = parser.parse_args()
@@ -186,22 +207,28 @@ def main():
         for port in sorted(targets[protocol]):
             tasks.append((protocol, port))
 
+    print(
+        f"Сканирование {args.ip}: "
+        f"TCP={len(targets['tcp'])}, "
+        f"UDP={len(targets['udp'])}"
+    )
+
     results = []
 
     with ThreadPoolExecutor(
         max_workers=args.num_threads
     ) as executor:
 
-        futures = {
+        futures = [
             executor.submit(
                 scan_port,
                 args.ip,
                 protocol,
                 port,
                 args.timeout
-            ): (protocol, port)
+            )
             for protocol, port in tasks
-        }
+        ]
 
         for future in as_completed(futures):
             result = future.result()
