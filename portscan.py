@@ -1,225 +1,233 @@
-#!/usr/bin/env python3
 import argparse
 import ipaddress
-import os
-import random
-import sys
+import socket
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Iterable, List, Optional, Set, Tuple
 
 
-from scapy.layers.inet import ICMP, IP, TCP, UDP
-from scapy.sendrecv import send, sr1
-from scapy.config import conf
+def parse_ports(spec):
+    ports = set()
 
-conf.verb = 0
-
-
-def parse_port_spec(spec: str) -> Set[Tuple[str, int]]:
-    if "/" not in spec:
-        proto = spec.lower()
-        if proto not in ("tcp", "udp"):
-            raise ValueError(f"Неподдерживаемый протокол или формат: '{spec}'")
-        return {(proto, port) for port in range(1, 65536)}
-
-    proto_raw, ports_raw = spec.split("/", 1)
-    proto = proto_raw.lower()
-    if proto not in ("tcp", "udp"):
-        raise ValueError(f"Неподдерживаемый протокол: '{proto_raw}'")
-
-    if not ports_raw.strip():
-        raise ValueError(f"Пустой список портов в спецификации: '{spec}'")
-
-    targets: Set[Tuple[str, int]] = set()
-    for part in ports_raw.split(","):
-        part = part.strip()
+    for part in spec.split(","):
         if not part:
-            raise ValueError(f"Пустой элемент списка портов в '{spec}'")
+            raise ValueError("Пустой элемент списка портов")
 
         if "-" in part:
-            bounds = part.split("-", 1)
-            try:
-                start = int(bounds[0])
-                end = int(bounds[1])
-            except ValueError as exc:
-                raise ValueError(f"Некорректный диапазон портов '{part}'") from exc
+            bounds = part.split("-")
 
-            if not (1 <= start <= end <= 65535):
-                raise ValueError(f"Диапазон вне допустимых границ 1..65535: '{part}'")
+            if len(bounds) != 2:
+                raise ValueError(f"Некорректный диапазон: {part}")
 
-            for port in range(start, end + 1):
-                targets.add((proto, port))
+            start = int(bounds[0])
+            end = int(bounds[1])
+
+            if start > end:
+                raise ValueError(f"Некорректный диапазон: {part}")
+
+            if start < 1 or end > 65535:
+                raise ValueError(f"Порт вне диапазона: {part}")
+
+            ports.update(range(start, end + 1))
+
         else:
-            try:
-                port = int(part)
-            except ValueError as exc:
-                raise ValueError(f"Некорректный порт '{part}'") from exc
+            port = int(part)
 
-            if not (1 <= port <= 65535):
-                raise ValueError(f"Порт вне допустимых границ 1..65535: '{part}'")
+            if not 1 <= port <= 65535:
+                raise ValueError(f"Некорректный порт: {port}")
 
-            targets.add((proto, port))
+            ports.add(port)
 
-    return targets
+    return sorted(ports)
 
 
-def build_targets(specs: Iterable[str]) -> List[Tuple[str, int]]:
-    spec_list = list(specs)
-    all_targets: Set[Tuple[str, int]] = set()
+def parse_targets(targets):
+    result = {
+        "tcp": set(),
+        "udp": set()
+    }
 
-    if not spec_list:
-        for port in range(1, 1025):
-            all_targets.add(("tcp", port))
-            all_targets.add(("udp", port))
-    else:
-        for spec in spec_list:
-            all_targets |= parse_port_spec(spec)
+    for target in targets:
+        target = target.lower()
 
-    return sorted(all_targets, key=lambda item: (item[1], item[0]))
+        if "/" in target:
+            protocol, ports_spec = target.split("/", 1)
+        else:
+            protocol = target
+            ports_spec = "1-65535"
+
+        if protocol not in ("tcp", "udp"):
+            raise ValueError(
+                f"Неизвестный протокол: {protocol}"
+            )
+
+        result[protocol].update(parse_ports(ports_spec))
+
+    return result
 
 
-def parse_args(argv: List[str]) -> argparse.Namespace:
+def scan_tcp(ip, port, timeout):
+    try:
+        start = time.perf_counter()
+
+        with socket.create_connection(
+            (ip, port),
+            timeout=timeout
+        ):
+            elapsed = (time.perf_counter() - start) * 1000
+
+            return {
+                "protocol": "TCP",
+                "port": port,
+                "time": elapsed
+            }
+
+    except (OSError, socket.timeout):
+        return None
+
+
+def scan_udp(ip, port, timeout):
+    try:
+        address_info = socket.getaddrinfo(
+            ip, port, type=socket.SOCK_DGRAM
+        )[0]
+
+        family, socktype, proto, _, address = address_info
+
+        with socket.socket(family, socktype, proto) as sock:
+            sock.settimeout(timeout)
+            sock.connect(address)
+            sock.send(b"\x00")
+
+            data = sock.recv(1024)
+
+            if data is not None:
+                return {
+                    "protocol": "UDP",
+                    "port": port,
+                    "time": None
+                }
+
+    except socket.timeout:
+        return None
+
+    except OSError:
+        return None
+
+    return None
+
+
+def scan_port(ip, protocol, port, timeout):
+    if protocol == "tcp":
+        return scan_tcp(ip, port, timeout)
+
+    return scan_udp(ip, port, timeout)
+
+
+def main():
     parser = argparse.ArgumentParser(
-        prog="portscan",
-        description="TCP SYN и UDP сканер портов",
+        description="TCP/UDP Port Scanner"
     )
+
+    parser.add_argument(
+        "ip",
+        help="IP-адрес целевого устройства"
+    )
+
+    parser.add_argument(
+        "targets",
+        nargs="+",
+        help="Протоколы и порты: tcp/80, udp/53"
+    )
+
     parser.add_argument(
         "--timeout",
         type=float,
         default=2.0,
-        help="Таймаут ожидания ответа в секундах (по умолчанию 2с)",
+        help="Таймаут ожидания ответа в секундах (по умолчанию 2)"
     )
+
     parser.add_argument(
         "-j",
         "--num-threads",
         type=int,
-        default=10,
-        help="Число потоков",
+        default=100,
+        help="Количество потоков (по умолчанию 100)"
     )
+
     parser.add_argument(
-        "-v",
+"-v",
         "--verbose",
         action="store_true",
-        help="Подробный режим",
-    )
-    parser.add_argument(
-        "-g",
-        "--guess",
-        action="store_true",
-        help="Определение протокола прикладного уровня",
-    )
-    parser.add_argument(
-        "ip_address",
-        help="Целевой IP-адрес",
-    )
-    parser.add_argument(
-        "specs",
-        nargs="*",
-        help="Спецификации вида {tcp|udp}[/[PORT|PORT-PORT],...]",
+        help="Вывод времени TCP-сканирования"
     )
 
-    args = parser.parse_args(argv)
 
+
+    args = parser.parse_args()
     try:
-        ipaddress.ip_address(args.ip_address)
-    except ValueError as exc:
-        parser.error(f"Некорректный IP-адрес '{args.ip_address}': {exc}")
+        ipaddress.ip_address(args.ip)
+    except ValueError:
+        parser.error("Некорректный IP-адрес")
 
     if args.timeout <= 0:
-        parser.error("--timeout должен быть больше 0")
+        parser.error("Таймаут должен быть положительным")
 
     if args.num_threads < 1:
-        parser.error("--num-threads должен быть не меньше 1")
-
-    return args
-
-
-def scan_tcp_syn(ip: str, port: int, timeout: float) -> Optional[Tuple[str, int]]:
-    sport = random.randint(1025, 65535)
-    seq = random.randint(0, (1 << 32) - 1)
-
-    syn_pkt = IP(dst=ip) / TCP(sport=sport, dport=port, flags="S", seq=seq)
-    resp = sr1(syn_pkt, timeout=timeout, verbose=0)
-
-    if resp is None or not resp.haslayer(TCP):
-        return None
-
-    tcp_resp = resp[TCP]
-    if (tcp_resp.flags & 0x12) == 0x12:
-        rst_pkt = IP(dst=ip) / TCP(
-            sport=tcp_resp.dport,
-            dport=port,
-            seq=tcp_resp.ack,
-            flags="R",
-        )
-        send(rst_pkt, verbose=0)
-        return ("TCP", port)
-
-    return None
-
-
-def scan_udp(ip: str, port: int, timeout: float) -> Optional[Tuple[str, int]]:
-    sport = random.randint(1025, 65535)
-    udp_pkt = IP(dst=ip) / UDP(sport=sport, dport=port)
-    resp = sr1(udp_pkt, timeout=timeout, verbose=0)
-
-    if resp is None:
-        return ("UDP", port)
-
-    if resp.haslayer(ICMP):
-        icmp_resp = resp[ICMP]
-        if icmp_resp.type == 3 and icmp_resp.code == 3:
-            return None
-
-    if resp.haslayer(UDP):
-        return ("UDP", port)
-
-    return None
-
-
-def scan_target(ip: str, proto: str, port: int, timeout: float) -> Optional[Tuple[str, int]]:
-    if proto == "tcp":
-        return scan_tcp_syn(ip, port, timeout)
-    if proto == "udp":
-        return scan_udp(ip, port, timeout)
-    return None
-
-
-def main(argv: List[str]) -> int:
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        print(
-            "Ошибка: для работы scapy с raw-сокетами требуются права root (запустите через sudo).",
-            file=sys.stderr,
-        )
-        return 1
-
-    args = parse_args(argv)
+        parser.error("Количество потоков должно быть больше нуля")
 
     try:
-        targets = build_targets(args.specs)
-    except ValueError as exc:
-        print(f"Ошибка в параметрах запуска: {exc}", file=sys.stderr)
-        return 2
+        targets = parse_targets(args.targets)
+    except ValueError as error:
+        parser.error(str(error))
 
-    found: List[Tuple[str, int]] = []
+    tasks = []
 
-    with ThreadPoolExecutor(max_workers=args.num_threads) as executor:
-        futures = [
-            executor.submit(scan_target, args.ip_address, proto, port, args.timeout)
-            for proto, port in targets
-        ]
+    for protocol in ("tcp", "udp"):
+        for port in sorted(targets[protocol]):
+            tasks.append((protocol, port))
+
+    results = []
+
+    with ThreadPoolExecutor(
+        max_workers=args.num_threads
+    ) as executor:
+
+        futures = {
+            executor.submit(
+                scan_port,
+                args.ip,
+                protocol,
+                port,
+                args.timeout
+            ): (protocol, port)
+            for protocol, port in tasks
+        }
+
         for future in as_completed(futures):
-            res = future.result()
-            if res is not None:
-                found.append(res)
+            result = future.result()
 
-    found.sort(key=lambda item: (item[1], item[0]))
+            if result is not None:
+                results.append(result)
 
-    for proto, port in found:
-        print(f"{proto} {port}")
+    results.sort(
+        key=lambda item: (
+            item["protocol"],
+            item["port"]
+        )
+    )
 
-    return 0
+    for result in results:
+        protocol = result["protocol"]
+        port = result["port"]
+
+        output = f"{protocol} {port}"
+
+        if args.verbose and protocol == "TCP":
+            output += f" {result['time']:.2f}"
+
+
+        print(output)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    main()
